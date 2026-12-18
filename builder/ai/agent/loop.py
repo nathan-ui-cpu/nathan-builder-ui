@@ -1,0 +1,1073 @@
+"""The single agentic loop for Builder AI.
+
+`AgentRunner` holds the per-request state, builds the message list, and drives
+one tool-calling loop until the model stops requesting tools. Tool *behaviour*
+lives in the registry; this file only orchestrates.
+
+The server is authoritative for every turn: the page is loaded from the DB into
+a mutating `WorkingTree`, ops are applied there first and persisted after each
+round, and the accepted ops are mirrored to the editor canvas (which is a live
+VIEW, not a second source of truth). Ops the tree rejects are never emitted, so
+canvas and server can't diverge.
+
+What the chat sees of a turn (realtime events, the timeline) is in events.py.
+"""
+
+import json
+import logging
+import re
+import time
+
+import frappe
+
+from builder.ai import llm
+from builder.ai.agent import next_steps
+from builder.ai.agent.clock import OutOfTime, TurnClock
+from builder.ai.agent.context import CONTEXT_PROVIDERS, GuideContext
+from builder.ai.agent.events import TurnEvents
+from builder.ai.agent.pending import PendingAction, request_confirmation
+from builder.ai.agent.registry import ToolContext, ToolRegistry, build_default_registry
+from builder.ai.agent.workspace import AgentWorkspace, Card, TurnBlocked, get_workspace_class
+from builder.ai.attachments import PLACING_NOTE, TurnImages
+from builder.ai.block_codec import BlockCodec
+from builder.ai.documents import TurnDocuments
+from builder.ai.models import ModelRegistry
+from builder.ai.prompts import Prompts
+from builder.ai.session import AISession
+from builder.ai.skills import Skills
+
+logger = frappe.logger("builder.ai.agent.loop")
+logger.setLevel(logging.INFO)
+
+# One turn may span several rounds: server-tool reads, plus a model that applies a
+# page-wide change in batches across rounds. High enough to finish a big multi-block
+# fix (a "fix everything" can drip a few edits per round on weaker models), bounded so
+# a runaway loop can't spin. When the cap IS hit the turn ends with a "continue" hint.
+MAX_ROUNDS = 40
+# Why a turn ended before the model finished, said in the reply with an offer to continue.
+UNFINISHED_NOTES = {
+	"max_rounds": "I hit my edit-step limit for one turn before finishing",
+	"time_limit": "I ran out of time for one turn before finishing",
+}
+CONTINUE_STEP = "Continue"
+
+# A step can spend its whole max_tokens thinking, drafting the edit it never gets to
+# call. Ending the turn there leaves an empty reply, so the model is told to act.
+OUT_OF_ROOM_NUDGES = 2
+OUT_OF_ROOM_NUDGE = (
+	"Your last step ran out of output room while thinking, before it called a tool. "
+	"Act now: keep the planning short and make the change in smaller edits, a section at a time."
+)
+
+# A streaming round is retried on transient failure (litellm can't fall back mid-stream).
+# Backoff is STREAM_BACKOFF_BASE * 2**attempt → ~1s, 2s before the final give-up.
+STREAM_MAX_ATTEMPTS = 3
+STREAM_BACKOFF_BASE = 1.0
+
+# name, = or :, an opening quote (JSON-escaped in dumped args), then the value
+SECRET_RE = re.compile(
+	r"""(?i)\b(api[_-]?key|api[_-]?secret|client[_-]?secret|secret|password|passwd|"""
+	r"""access[_-]?token|auth[_-]?token|authorization)(\\?["']?\s*[:=]\s*\\?["'])([^"'\\]{4,})"""
+)
+
+
+def redact_secrets(text: str) -> str:
+	return SECRET_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", text)
+
+
+def rollback_quietly() -> None:
+	"""Roll back a failed turn's transaction. With the database connection gone (Postgres
+	restarted mid-turn) the rollback raises too, and the turn must still end in the chat."""
+	try:
+		frappe.db.rollback()
+	except Exception:
+		logger.error("Rollback failed", exc_info=True)
+
+
+def rollback_if_aborted() -> None:
+	"""Roll back a transaction a failed query aborted (Postgres), where every later query
+	raises until the rollback. One that still works, as on MariaDB, keeps the failed round's
+	work."""
+	try:
+		frappe.db.sql("select 1")
+	except Exception:
+		rollback_quietly()
+
+
+class CancelledError(Exception):
+	"""Raised inside the stream loops when the user cancels the turn."""
+
+
+class NotesSentNow(Exception):
+	"""Raised inside a model step when the user sends their notes now: the step is
+	dropped and run again with the notes read in."""
+
+
+# --- prompt-cache breakpoints (Claude via OpenRouter; stripped elsewhere) ------
+# Ported from the agent-v2 rewrite, where this scheme measured ~90% cache reads
+# on real multi-round builds (~80% input-cost cut). The system and end-of-history
+# breakpoints hold the cross-turn prefix (prompt + tools + conversation); user
+# turns are minutes apart, so the default 5-minute TTL would expire on exactly
+# the entries the next turn re-matches — 1h costs 2x to write but breaks even by
+# the third turn of a session.
+SYSTEM_CACHE_CONTROL = {"type": "ephemeral", "ttl": "1h"}
+TURN_CACHE_CONTROL = {"type": "ephemeral"}
+# Anthropic allows at most 4 cache_control markers per request.
+MAX_CACHE_MARKERS = 4
+# Anthropic matches an existing cache entry only within ~20 content blocks
+# behind a marker; long turns get a mid-turn anchor every this many messages so
+# consecutive rounds always land inside the lookback window.
+MID_TURN_MARKER_EVERY = 15
+
+
+def marker_position(messages: list[dict], pos: int) -> int:
+	"""The nearest position at or before `pos` whose message HAS content. A marker
+	on a content-less assistant tool_calls message would materialize as an empty
+	text block on the Claude path (see llm.patch_messages_for_provider), which
+	Anthropic's API rejects."""
+	while pos > 0 and not messages[pos].get("content"):
+		pos -= 1
+	return pos
+
+
+class AgentRunner:
+	def __init__(
+		self,
+		prompt: str,
+		model: str,
+		api_key: str,
+		*,
+		user: str | None = None,
+		workspace: AgentWorkspace,
+		session_id: str | None = None,
+		images: list[dict] | None = None,
+		documents: list[dict] | None = None,
+		effort: str | None = None,
+		tools: ToolRegistry | None = None,
+		system_prompt: str | None = None,
+	):
+		self.prompt = prompt
+		self.model = model
+		self.api_key = api_key
+		self.user = user or frappe.session.user
+		self.workspace = workspace
+		self.session_id = session_id
+		self.events = TurnEvents(self.user, session_id, workspace.home)
+		self.context_providers = (
+			*workspace.context_providers,
+			GuideContext(workspace.page_id),
+			*CONTEXT_PROVIDERS,
+		)
+		self.images = TurnImages.from_payload(images)
+		self.documents = TurnDocuments.from_payload(documents)
+		self.effort = llm.Effort(effort)
+		# Started with the job, whose own timeout lies past this budget.
+		self.clock = TurnClock(self.effort.turn_budget)
+		self.tools = tools or build_default_registry()
+		# Skills in context, including read_skill results; reset on every turn.
+		self.attached_skills: set[str] = set()
+		self.round_skills: set[str] = set()
+		# The editor-URL prefix is site-configurable; resolve it so the links the
+		# agent writes (e.g. to a page it built off-canvas) actually work here.
+		self.system_prompt = (system_prompt or Prompts.AGENT_SYSTEM).replace(
+			"{BUILDER_PATH}", frappe.conf.builder_path or "builder"
+		)
+		# Successful WRITE-side server-tool calls this turn (settings, scripts, data,
+		# page creation…) — counts as real work for the no-op-claim guards.
+		self.server_mutations = 0
+		# Per-turn debug trace (one entry per round) + why the turn ended. Persisted on
+		# the assistant message so the agent debugger can explain what the model did and
+		# why it stopped (e.g. "model_finished after 1 round, 2 tool calls").
+		self.trace: list[dict] = []
+		self.stop_reason = ""
+		# Debug signals: how many tool-arg blobs needed json_repair, and the finish_reason
+		# of each LLM call (="length" flags truncation — the usual cause of broken args).
+		self.args_repaired = 0
+		self.finish_reasons: list[str | None] = []
+		self.out_of_room_nudges = 0
+		# How many streaming rounds had to be retried after a transient failure this turn.
+		# Surfaced like args_repaired so a flaky provider shows up in the data, not as a
+		# silent turn failure.
+		self.stream_retries = 0
+		# Every turn runs on the model the user picked: edit taste matters as much as
+		# generation taste, and silently swapping a deliberately-picked model is the
+		# surest way to degrade output.
+		self.loop_model = self.model
+		# Cache-breakpoint anchors, set by build_messages (see refresh_cache_markers).
+		self.history_end_index = 0
+		self.prompt_index = 0
+		# Redis run-lock token for this session's turn (see AISession.start_run).
+		self.run_token: str | None = None
+		# Per-turn token tally, summed across every LLM call this turn (the loop's
+		# tool-calling rounds + the generation stream). Surfaced in debug metadata and
+		# logged so the selector/tiered-context changes can be measured against baseline.
+		# `cached_tokens` is the cache-read slice of prompt_tokens; `per_call` keeps
+		# each call's split so a turn can be read round by round.
+		self.usage = {
+			"prompt_tokens": 0,
+			"completion_tokens": 0,
+			"total_tokens": 0,
+			"cached_tokens": 0,
+			"calls": 0,
+			"per_call": [],
+		}
+		# What tools get of this turn, and own: the runner reads back what they leave on it.
+		self.tool_context = ToolContext(
+			workspace=workspace,
+			events=self.events,
+			tools=self.tools,
+			user=self.user,
+			session_id=session_id,
+			model=model,
+			loop_model=self.loop_model,
+			api_key=api_key,
+			effort=self.effort,
+			clock=self.clock,
+			images=self.images,
+			documents=self.documents,
+			attached_skills=self.attached_skills,
+			attach_skill=self.attach_skill,
+			require_skill=self.require_skill,
+			record_usage=self.record_usage,
+			stop_requested=self.stop_requested,
+			interruptible_sleep=self.interruptible_sleep,
+			checkpoint=self.checkpoint,
+		)
+
+	# --- cancellation -----------------------------------------------------
+
+	def cancel_key(self) -> str | None:
+		return f"builder_ai_cancel:{self.session_id}" if self.session_id else None
+
+	def is_cancelled(self) -> bool:
+		key = self.cancel_key()
+		# use_local_cache=False is critical: the cancel is set by a DIFFERENT
+		# web worker, and Frappe's per-request local cache would otherwise
+		# pin the first (miss) result and never re-read Redis.
+		return bool(frappe.cache.get_value(key, use_local_cache=False)) if key else False
+
+	def clear_cancel_flag(self) -> None:
+		if key := self.cancel_key():
+			frappe.cache.delete_value(key)
+
+	def stop_requested(self) -> Exception | None:
+		"""A cancel ends the turn; notes sent now end only the step being streamed; a
+		spent budget ends the turn with an offer to continue."""
+		if self.is_cancelled():
+			return CancelledError()
+		if AISession.notes_wanted_now(self.session_id):
+			return NotesSentNow()
+		if self.clock.expired():
+			return OutOfTime()
+		return None
+
+	def interruptible_sleep(self, seconds: float) -> None:
+		"""Sleep in small steps so a cancel during retry backoff is honored within ~0.25s
+		instead of blocking the worker for the full delay."""
+		waited = 0.0
+		while waited < seconds:
+			if self.is_cancelled():
+				raise CancelledError
+			step = min(0.25, seconds - waited)
+			time.sleep(step)
+			waited += step
+
+	@staticmethod
+	def cached_prompt_tokens(usage) -> int:
+		"""The cache-read slice of prompt tokens, across provider shapes: OpenAI/litellm
+		put it under prompt_tokens_details.cached_tokens; Anthropic exposes
+		cache_read_input_tokens. 0 when the provider reports neither."""
+		details = getattr(usage, "prompt_tokens_details", None)
+		if details and (cached := getattr(details, "cached_tokens", None)):
+			return cached
+		return getattr(usage, "cache_read_input_tokens", 0) or 0
+
+	def record_usage(self, chunk, model: str | None = None) -> None:
+		"""Add a streamed chunk's usage to the per-turn tally. Only the final chunk of
+		a stream (stream_options.include_usage) carries usage; the rest are None.
+		`model` is unused now that only token counts are tallied; kept so callers can
+		keep naming the model that produced the stream."""
+		usage = getattr(chunk, "usage", None)
+		if not usage:
+			return
+		prompt = getattr(usage, "prompt_tokens", 0) or 0
+		completion = getattr(usage, "completion_tokens", 0) or 0
+		total = getattr(usage, "total_tokens", 0) or 0
+		cached = self.cached_prompt_tokens(usage)
+		self.usage["prompt_tokens"] += prompt
+		self.usage["completion_tokens"] += completion
+		self.usage["total_tokens"] += total
+		self.usage["cached_tokens"] += cached
+		self.usage["calls"] += 1
+		self.usage["per_call"].append({"prompt": prompt, "completion": completion, "cached": cached})
+
+	def record_round(self, round_index: int, tool_operations: list[dict], text: str) -> None:
+		"""Append one round to the debug trace: which tools the model called (with
+		truncated args) and any text it wrote. This is what the agent debugger reads to
+		explain a turn — e.g. why it applied only N blocks."""
+		self.trace.append(
+			{
+				"round": round_index,
+				"tools": [
+					{
+						"name": op["tool_name"],
+						"args": BlockCodec.truncate_for_log(
+							redact_secrets(json.dumps(op.get("args", {}), ensure_ascii=False)), 300
+						),
+					}
+					for op in tool_operations
+				],
+				"text": BlockCodec.truncate_for_log(text or "", 300),
+			}
+		)
+
+	# --- message construction --------------------------------------------
+
+	def post_card(self, card: Card | None) -> None:
+		if card:
+			AISession.try_append_message(
+				self.session_id,
+				"assistant",
+				card.text,
+				message_type="clarification",
+				task_type="agent",
+				metadata={"status": "pending_action", **card.metadata},
+			)
+
+	def attach_skill(self, name: str, reason: str) -> str:
+		"""A skill the open page's state calls for, put in context before the model asks."""
+		if name in self.attached_skills:
+			return ""
+		self.attached_skills.add(name)
+		return f"{reason}, here is the {name} skill in full; no read_skill needed this turn:\n\n{Skills.read(name, self.session_id)}"
+
+	def require_skill(self, name: str) -> str | None:
+		# A read alongside a write has not reached the model that authored that write.
+		if name not in self.round_skills:
+			return (
+				f"FAILED: read_skill('{name}') before authoring this work, then retry in the next round "
+				"using its guidance. Nothing was changed. Read it again on each continuation turn."
+			)
+		return None
+
+	def build_messages(self) -> list[dict]:
+		messages: list[dict] = [{"role": "system", "content": self.system_prompt}]
+
+		# Prior conversation FIRST, as proper role-tagged turns: old turns replay
+		# byte-stable from the session rows, so system + history stays a provider-
+		# cache prefix hit ACROSS turns. The page context goes after — it changes
+		# every turn and would otherwise invalidate everything behind it.
+		messages.extend(
+			AISession.build_context_messages_from_id(
+				self.session_id, include_images=ModelRegistry.supports_vision(self.loop_model)
+			)
+		)
+		self.history_end_index = len(messages) - 1
+
+		# The page identity and selections stay useful across tasks. Load the full
+		# tree on demand: this context is cached across rounds, but changed history
+		# ahead of it generally prevents reuse across turns.
+		context = "\n\n".join(text for provider in self.context_providers if (text := provider.text(self)))
+		if context:
+			messages.append({"role": "user", "content": context})
+			messages.append({"role": "assistant", "content": "Understood. I have the current context."})
+
+		user_text = self.prompt
+		user_text += "".join(
+			"\n\n" + addon
+			for provider in self.context_providers
+			if (addon := provider.user_prompt_addon(self))
+		)
+		user_text += self.images.brief_note()
+		if self.images.file_urls() or self.documents.file_urls():
+			user_text += PLACING_NOTE
+		# a document's text reaches every model; images only reach a vision one (api.run refuses the rest)
+		if parts := self.documents.parts() + self.images.parts():
+			messages.append({"role": "user", "content": [{"type": "text", "text": user_text}, *parts]})
+		else:
+			messages.append({"role": "user", "content": user_text})
+		self.prompt_index = len(messages) - 1
+		return messages
+
+	def refresh_cache_markers(self, messages: list[dict]) -> None:
+		"""Re-derive the prompt-cache breakpoints before every LLM round (Claude
+		routes only benefit; llm.py strips the markers for other providers).
+		Deterministic positions: the system prompt and the end of the replayed
+		history (both 1h TTL — they are the prefix the NEXT turn re-matches, and
+		user turns are minutes apart, so the 5m default would expire exactly on
+		the entries that matter across turns), the current user prompt (the stable
+		turn-start prefix), the newest message (caches this round's prefix for the
+		next), and a mid-turn anchor every MID_TURN_MARKER_EVERY messages so a
+		long turn's rounds stay inside Anthropic's cache-lookback window. Capped
+		at 4 markers, oldest dropped first — their cache entries were already
+		written by earlier rounds."""
+		for m in messages:
+			m.pop("cache_control", None)
+			if isinstance(m.get("content"), list):
+				for block in m["content"]:
+					if isinstance(block, dict):
+						block.pop("cache_control", None)
+		last = marker_position(messages, len(messages) - 1)
+		history_end = max(self.history_end_index, 0)
+		positions = {0, history_end, self.prompt_index, last}
+		span = len(messages) - 1 - self.prompt_index
+		if span > MID_TURN_MARKER_EVERY + 3:
+			anchor = self.prompt_index + MID_TURN_MARKER_EVERY * (span // MID_TURN_MARKER_EVERY)
+			positions.add(marker_position(messages, min(anchor, last)))
+		long_lived = {0, history_end}
+		for pos in sorted(positions)[-MAX_CACHE_MARKERS:]:
+			messages[pos]["cache_control"] = SYSTEM_CACHE_CONTROL if pos in long_lived else TURN_CACHE_CONTROL
+
+	# --- LLM call ---------------------------------------------------------
+
+	def call_tool_llm(self, messages: list[dict]) -> tuple[list[dict], str, list[dict]]:
+		"""Stream one tool-calling round, retrying the WHOLE round on a transient stream
+		failure (network drop, 429, 5xx, mid-stream reset). Safe because a round applies
+		nothing until it returns — ops are emitted and `messages` mutated by the caller only
+		after this returns, so a failed attempt leaves no partial state; we just re-issue the
+		identical completion (the cached prefix makes the retry cheap). litellm can't fall
+		back mid-stream (fallbacks are off while streaming), so this is the retry layer."""
+		self.round_skills = self.attached_skills.copy()
+		for attempt in range(STREAM_MAX_ATTEMPTS):
+			try:
+				return self.stream_tool_round(messages)
+			except (CancelledError, NotesSentNow, OutOfTime):
+				raise
+			except Exception as exc:
+				# no retry past the budget: it would only run into the job's timeout
+				if attempt == STREAM_MAX_ATTEMPTS - 1 or not llm.is_retryable(exc) or self.clock.expired():
+					raise
+				self.stream_retries += 1
+				backoff = STREAM_BACKOFF_BASE * (2**attempt)
+				logger.warning(
+					"Stream round failed (attempt %d/%d): %s — retrying in %.1fs",
+					attempt + 1,
+					STREAM_MAX_ATTEMPTS,
+					exc,
+					backoff,
+				)
+				self.interruptible_sleep(backoff)
+
+	def stream_tool_round(self, messages: list[dict]) -> tuple[list[dict], str, list[dict]]:
+		"""Stream one tool-calling completion. Returns (tool_operations,
+		text_content, raw_tool_calls). Applies nothing (see call_tool_llm) —
+		accumulates into locals only, so it is safe to re-run; the narration it
+		emits is only ever shown, never state a retry could corrupt.
+
+		Tool-call arguments are accumulated by index across chunks.
+		`raw_tool_calls` reconstruct the assistant turn for a follow-up round.
+		Large artifacts (e.g. a full page) are NOT streamed here — the model
+		calls an artifact tool with a short brief, and the loop hands generation
+		to that tool's generator, which streams the artifact as content.
+		"""
+		stream = llm.complete_with_tools(
+			self.loop_model,
+			messages,
+			self.tools.schemas(self.round_skills, self.tool_context.unavailable_tools),
+			self.effort.params("agent"),
+			api_key=self.api_key,
+			stream=True,
+			timeout=self.effort.stall_timeout,
+			cache_key=self.session_id,
+		)
+
+		content_parts: list[str] = []
+		# index -> {"id", "name", "args"}; preserves call order across chunks.
+		acc: dict[int, dict] = {}
+		finish_reason = None
+		# The model is thinking until it emits its first output of any kind. Providers
+		# that stream reasoning fill this step with it; the rest leave it holding just
+		# the latency, which is still the honest answer to "what is it doing?".
+		# A retry re-issues the identical completion, so whatever the failed attempt
+		# streamed has to come off the screen first or the answer arrives doubled.
+		self.events.clear_text()
+		thinking = self.events.add_step("thinking", status="running")
+		thinking_since: float | None = time.monotonic()
+
+		try:
+			for chunk in stream:
+				if stop := self.stop_requested():
+					try:
+						stream.close()
+					except Exception:
+						pass
+					raise stop
+				self.record_usage(chunk)
+				# The final include_usage chunk carries usage but no choices.
+				if not chunk.choices:
+					continue
+				if fr := chunk.choices[0].finish_reason:
+					finish_reason = fr
+				delta = chunk.choices[0].delta
+				content = getattr(delta, "content", None)
+				tool_calls = getattr(delta, "tool_calls", None)
+				if reasoning := getattr(delta, "reasoning_content", None):
+					self.events.stream_reasoning(thinking, reasoning)
+				if thinking_since is not None and (content or tool_calls):
+					self.events.finish_step(thinking, started=thinking_since)
+					thinking_since = None
+				if content:
+					content_parts.append(content)
+					# Stream the model's words as it writes them. A round that turns out
+					# to have called tools commits this as a narration step below; the
+					# last round's text is the turn's answer and stays as the content.
+					self.events.stream_text(content)
+				for tc in tool_calls or []:
+					idx = tc.index if tc.index is not None else 0
+					entry = acc.setdefault(idx, {"id": None, "name": None, "args": ""})
+					if tc.id:
+						entry["id"] = tc.id
+					fn = getattr(tc, "function", None)
+					if fn and fn.name:
+						entry["name"] = fn.name
+					if fn and fn.arguments:
+						entry["args"] += fn.arguments
+		finally:
+			# A cancel or a dropped stream must not leave the spinner running forever.
+			if thinking_since is not None:
+				self.events.finish_step(thinking, started=thinking_since)
+
+		tool_operations: list[dict] = []
+		raw_tool_calls: list[dict] = []
+		for idx in sorted(acc):
+			entry = acc[idx]
+			if not entry["name"]:
+				continue
+			raw_arguments = entry["args"] or ""
+			parsed, repaired = llm.loads_tolerant(raw_arguments)
+			truncated_args = BlockCodec.truncate_for_log(raw_arguments, 2000)
+			if parsed is None:
+				# Even tolerant parsing failed — don't silently drop to {} with no trace
+				# (that surfaces as an empty plan/edit). Log it loudly.
+				args = {}
+				logger.warning(
+					"AI tool args UNPARSEABLE (tool=%s): %s",
+					entry["name"],
+					truncated_args,
+				)
+			else:
+				args = parsed if isinstance(parsed, dict) else {}
+				if repaired:
+					self.args_repaired += 1
+					logger.warning(
+						"AI tool args recovered via json_repair (tool=%s): %s",
+						entry["name"],
+						truncated_args,
+					)
+			logger.info(
+				"AI tool response: tool=%s, repaired=%s, raw_arguments=%s",
+				entry["name"],
+				repaired,
+				truncated_args,
+			)
+			tool_operations.append({"tool_name": entry["name"], "args": args})
+			raw_tool_calls.append(
+				{
+					"id": entry["id"],
+					"type": "function",
+					"function": {"name": entry["name"], "arguments": raw_arguments},
+				}
+			)
+
+		content = "".join(content_parts)
+		self.finish_reasons.append(finish_reason)
+		# finish_reason="length" means the model hit max_tokens mid-output — the usual
+		# cause of truncated/unparseable tool args. Surface it as the prime suspect.
+		if finish_reason == "length":
+			logger.warning("Agent LLM hit max_tokens (finish_reason=length) — tool args may be truncated")
+		logger.info(
+			"Agent LLM responded: tool_calls=%d, has_text=%s, finish_reason=%s",
+			len(tool_operations),
+			bool(content),
+			finish_reason,
+		)
+		return tool_operations, content, raw_tool_calls
+
+	# --- round execution ----------------------------------------------------
+
+	def op_kind(self, op: dict) -> str:
+		"""How the loop must handle one tool call: "artifact" (streamed generation),
+		"terminal" (ends the turn), or "server" (run the handler now). "unavailable": a
+		tool this user or model can't use, "unknown": no tool of that name."""
+		if op["tool_name"] in self.tool_context.unavailable_tools:
+			return "unavailable"
+		tool = self.tools.get(op["tool_name"])
+		if tool and tool.artifact:
+			return "artifact"
+		return tool.side if tool else "unknown"
+
+	def skill_missing(self, tool) -> str | None:
+		"""A skill-bound tool called before its skill reached the model (it named one
+		it was never offered)."""
+		return self.require_skill(tool.skill) if tool and tool.skill else None
+
+	def run_handler(self, tool, op: dict) -> str:
+		"""Run a server tool's handler, turning a crash into a tool result.
+
+		An unguarded handler takes the whole turn down: the exception unwinds to
+		run_turn, which can only apologise and abandon everything else the turn was
+		going to do. Seen live from a duplicate token id and from an image URL the
+		provider could not fetch. Reported as FAILED instead, which the tools already
+		use for expected failures, so the model can adjust and carry on. The savepoint
+		keeps a half-applied write from riding along."""
+		if missing := self.skill_missing(tool):
+			return missing
+		savepoint = f"tool_{self.server_mutations}"
+		frappe.db.savepoint(savepoint)
+		try:
+			return tool.handler(self.tool_context, op["args"])
+		except CancelledError:
+			raise
+		except Exception as e:
+			frappe.db.rollback(save_point=savepoint)
+			if llm.is_job_timeout(e):
+				raise  # the turn is out of time, not the tool broken
+			logger.warning(f"tool {op['tool_name']} raised: {e}", exc_info=True)
+			return f"FAILED: {op['tool_name']} errored ({type(e).__name__}: {e}). Adjust and try again."
+
+	def run_round(self, ops: list[dict]) -> list[str] | None:
+		"""Each call's result, in call order. A terminal tool runs last, so a card can't
+		discard the round's other work. None when a terminal tool ended the turn."""
+		results: dict[int, str] = {}
+		terminal_last = sorted(range(len(ops)), key=lambda i: self.op_kind(ops[i]) == "terminal")
+		for index in terminal_last:
+			if (content := self.run_op(ops[index])) is None:
+				return None
+			results[index] = content
+		return [results[index] for index in range(len(ops))]
+
+	def run_op(self, op: dict) -> str | None:
+		"""Produce one tool call's result string. Returns None when a terminal tool ended
+		the turn (its handler emitted the card and persisted it)."""
+		kind = self.op_kind(op)
+		if kind == "unknown":
+			return f"FAILED: there is no tool named {op['tool_name']}. Use the tools you were given."
+		if kind == "unavailable":
+			return (
+				f"FAILED: {op['tool_name']} isn't available to this user on this site. Use the other tools."
+			)
+		if held := self.tool_context.held_back.get(op["tool_name"]):
+			return held
+		tool = self.tools.get(op["tool_name"])
+		if kind == "terminal":
+			# A terminal handler may DECLINE by returning a string (e.g. "that DocType
+			# already exists") — the reason goes back as a tool result and the loop
+			# continues. None = the card was emitted and the turn is over.
+			return self.handle_terminal(op)
+		if kind == "artifact":
+			# Generation is a STEP of the turn: the generator streams the page live (the
+			# canvas preview), persists the page, and the loop continues — so the model
+			# can add scripts, verify, and refine in the same turn.
+			return tool.generator(self.tool_context, op["args"])
+		entry = self.events.begin_activity(tool.name, *tool.step_labels(self.tool_context, op["args"]))
+		content = self.run_handler(tool, op)
+		self.events.end_activity(entry)
+		if not tool.reads_only and not str(content).startswith("FAILED"):
+			self.server_mutations += 1
+		return content
+
+	def commit_round_text(self, text: str) -> None:
+		"""Close off a tool-calling round's narration. The words were already streamed
+		as they were written; this fixes them in the timeline so the next round starts
+		with a clean slate. A silent round's tool steps speak for it."""
+		self.events.add_narration(next_steps.split(text or "")[0].strip())
+
+	def flush_pending_images(self, messages: list[dict]) -> None:
+		"""Images a tool captured this round (preview_page screenshots) ride a
+		follow-up user message — appended only after every role:"tool" result,
+		as the OpenAI message shape requires."""
+		for img in self.tool_context.pending_images:
+			messages.append(
+				{
+					"role": "user",
+					"content": [
+						{"type": "text", "text": img["caption"]},
+						{"type": "image_url", "image_url": {"url": img["data_url"]}},
+					],
+				}
+			)
+		self.tool_context.pending_images.clear()
+
+	def read_notes(self, messages: list[dict]) -> None:
+		"""Messages the user sent while this turn ran, read in between rounds. Each is
+		saved as a user message of its own so later turns see it too."""
+		for note in AISession.pop_notes(self.session_id):
+			AISession.try_append_message(
+				self.session_id,
+				"user",
+				note,
+				message_type="chat",
+				task_type="agent",
+				metadata={"screen_context": self.workspace.screen_context, "effort": self.effort.level},
+			)
+			messages.append({"role": "user", "content": f"(Sent while you were working.)\n{note}"})
+			self.events.emit("note", text=note)
+
+	# --- orchestration ----------------------------------------------------
+
+	def emit_cancelled(self) -> None:
+		msg, metadata, card = self.workspace.reply(self, "Cancelled.", "cancelled")
+		self.events.finish_running_steps()
+		AISession.try_append_message(
+			self.session_id,
+			"assistant",
+			msg,
+			message_type="status",
+			metadata={"status": "cancelled", **metadata, **self.events.timeline_metadata},
+		)
+		self.post_card(card)
+		self.events.emit("complete", message=msg, after_commit=True)
+
+	def fail_turn(self, message: str) -> None:
+		"""End the turn with a persisted error message + error event. The event goes out
+		even when the message can't be saved: the chat waits for it to end the turn."""
+		try:
+			message, metadata, card = self.workspace.reply(self, message, "error")
+			self.events.finish_running_steps()
+			AISession.try_append_message(
+				self.session_id,
+				"assistant",
+				message,
+				message_type="status",
+				metadata={"status": "error", **metadata, **self.events.timeline_metadata},
+			)
+			self.post_card(card)
+		except Exception:
+			logger.error("Could not save the turn's error message", exc_info=True)
+			# sent at once: after a failed save, no commit may come to send it
+			self.events.emit("error", message=message)
+			rollback_quietly()
+			return
+		self.events.emit("error", message=message, after_commit=True)
+
+	def run(self):
+		# Clear any stale cancel flag or notes from a previous turn before starting.
+		self.clear_cancel_flag()
+		AISession.clear_notes(self.session_id)
+		started = time.monotonic()
+		logger.info(
+			f"AgentRunner.run: home={self.workspace.home}, model={self.model}, "
+			f"session_id={self.session_id}, user={self.user}"
+		)
+
+		# One turn per session at a time — an atomic Redis lock with a TTL, so a
+		# crashed worker can never brick the session (the old is_running DB flag did).
+		if self.session_id:
+			self.run_token = AISession.start_run(self.session_id, self.effort.lock_ttl)
+			if self.run_token is None:
+				logger.warning(f"AgentRunner.run: session {self.session_id} already running, rejecting")
+				self.events.emit(
+					"error", message="Another AI request is still processing. Please wait for it to finish."
+				)
+				return
+
+		try:
+			self.run_turn(started)
+		finally:
+			self.clear_cancel_flag()
+			# Unread ones go back to the chat, which sends them as the next turn.
+			AISession.clear_notes(self.session_id)
+			self.workspace.close(self)
+			if self.session_id:
+				AISession.end_run(self.session_id, self.run_token)
+
+	def run_turn(self, started: float):
+		try:
+			self.workspace.open(self)
+		except TurnBlocked as blocked:
+			self.fail_turn(str(blocked))
+			return
+
+		self.tool_context.unavailable_tools = self.tools.unavailable(self.tool_context)
+		label = ModelRegistry.get_label(self.loop_model)
+		self.events.emit("progress", message=f"Thinking with {label}" if label else "Thinking…")
+
+		messages = self.build_messages()
+		summary_text = ""
+
+		try:
+			for round_index in range(MAX_ROUNDS):
+				# A cancel that landed mid-round (e.g. during a generation stream that
+				# kept its partial page) ends the turn HERE, before another paid call.
+				if round_index and self.is_cancelled():
+					raise CancelledError
+				self.clock.start_round()
+				self.refresh_cache_markers(messages)
+				try:
+					tool_operations, summary_text, raw_tool_calls = self.call_tool_llm(messages)
+				except NotesSentNow:
+					self.read_notes(messages)
+					continue
+				finally:
+					# However the step ended. Frappe runs Postgres at REPEATABLE READ: this
+					# transaction kept the snapshot of its first read while the model streamed,
+					# and an UPDATE to a row another request committed meanwhile (the page, by a
+					# preview job or the editor's autosave) fails as a serialization error. Only
+					# notes read in since the last commit are unsaved here, so committing gives
+					# the round's writes, or the turn's closing message, a fresh snapshot.
+					self.checkpoint()
+				self.record_round(round_index, tool_operations, summary_text)
+
+				if not tool_operations:
+					if self.ran_out_of_room(summary_text):
+						messages.append({"role": "user", "content": OUT_OF_ROOM_NUDGE})
+						continue
+					self.stop_reason = "model_finished"
+					break
+
+				# Committed for a terminal round too: the sentence the model writes
+				# before a card ("I'll settle the direction first…") is part of the
+				# conversation, and present_ui persists the timeline with the card.
+				self.commit_round_text(summary_text)
+
+				messages.append(
+					{"role": "assistant", "content": summary_text or None, "tool_calls": raw_tool_calls}
+				)
+				results = self.run_round(tool_operations)
+				if results is None:
+					return  # terminal card emitted + persisted
+				messages.extend(
+					{"role": "tool", "tool_call_id": tc["id"], "content": content}
+					for tc, content in zip(raw_tool_calls, results, strict=True)
+				)
+				if reply := self.closing_reply(tool_operations, results):
+					summary_text = reply
+					self.stop_reason = "model_finished"
+					self.checkpoint()
+					break
+				self.flush_pending_images(messages)
+				self.read_notes(messages)
+				self.checkpoint()
+			else:
+				# Loop ran the full MAX_ROUNDS without the model finishing — a very large
+				# bulk edit or a stuck loop. The work done so far still applies.
+				self.stop_reason = "max_rounds"
+
+		except CancelledError:
+			self.emit_cancelled()
+			return
+		except OutOfTime:
+			logger.info("Agent turn out of time after %d rounds", len(self.trace))
+			self.stop_reason = "time_limit"
+		except Exception as e:
+			if not llm.is_job_timeout(e):
+				logger.error(f"Agent LLM call failed: {e!s}", exc_info=True)
+				# without this, a transaction a failed query aborted fails the error log and the
+				# message below too, and the chat waits on the turn forever
+				rollback_if_aborted()
+				try:
+					frappe.log_error(f"Agent LLM call failed: {e}", "AgentRunner.run")
+				except Exception:
+					logger.error("Could not write the Error Log", exc_info=True)
+				# Never the raw provider/exception string: it can leak internals (keys, model
+				# ids, stack detail). Full error is logged above.
+				self.fail_turn(llm.user_facing_error(e))
+				return
+			# A step the loop can't watch ran past the budget and RQ stopped it. RQ kills
+			# the job a minute later, time enough to end the turn properly.
+			logger.warning(f"Agent turn reached its job timeout: {e!s}")
+			self.stop_reason = "time_limit"
+
+		self.finish_turn(summary_text, started)
+
+	def ran_out_of_room(self, text: str) -> bool:
+		"""The step hit max_tokens before saying or calling anything."""
+		if text or self.finish_reasons[-1:] != ["length"] or self.out_of_room_nudges >= OUT_OF_ROOM_NUDGES:
+			return False
+		self.out_of_room_nudges += 1
+		return True
+
+	def closing_reply(self, ops: list[dict], results: list[str]) -> str:
+		"""The reply a tool proposed this round ends the turn without another round when
+		nothing in the round still needs a look: every call landed, and none was a read
+		whose result the model has yet to see."""
+		reply, self.tool_context.proposed_reply = self.tool_context.proposed_reply, ""
+		if any((tool := self.tools.get(op["tool_name"])) and tool.reads_only for op in ops):
+			return ""
+		return "" if any("FAILED" in str(result) for result in results) else reply
+
+	def checkpoint(self) -> None:
+		"""Make this round's work durable. A turn runs as a background job, and a job
+		that raises rolls the WHOLE transaction back (background_jobs.execute_job) —
+		without this, a provider timeout in round 7 would discard the pages, scripts
+		and messages written in rounds 1-6. It is also what lets the editor and the
+		chat, both separate requests, see a long turn progress instead of nothing
+		until it ends. The loop also commits after each model stream, and a page
+		generation before it saves the page, so their writes get a fresh snapshot."""
+		frappe.db.commit()  # nosemgrep
+
+	def finish_turn(self, summary_text: str, started: float):
+		"""Wrap up a completed loop: pick/emit the final summary and persist the turn."""
+		summary_text, suggestions = next_steps.split(summary_text)
+		summary_text, reply_metadata, card = self.workspace.reply(self, summary_text, "complete")
+		unfinished = UNFINISHED_NOTES.get(self.stop_reason)
+		if not summary_text and not unfinished:
+			# A soft miss, not a failure: the model may have done real tool work (reads)
+			# and just failed to write its reply. Warn — and persist, so the turn doesn't
+			# vanish on reload.
+			logger.warning("Agent returned empty response (no text; tools=%d)", len(self.events.tool_steps))
+			if self.server_mutations:
+				note = "Done. The steps above were applied (I skipped the write-up)."
+			elif self.events.tool_steps:
+				note = (
+					"I gathered that information but didn't write up a reply. Ask me again and I'll answer."
+				)
+			else:
+				note = "I came back empty on that one. Try rephrasing your request."
+			metadata = {"status": "warning"}
+			if timeline := self.events.timeline:
+				metadata["steps"] = timeline
+			AISession.try_append_message(
+				self.session_id, "assistant", note, message_type="status", metadata=metadata
+			)
+			self.events.emit("error", message=note, warning=True, after_commit=True)
+			return
+
+		# The final round's words already reached the chat as they were written. Only
+		# say it again when it is NOT what the user is looking at — a synthesised
+		# summary, or one of the guards above having replaced what the model wrote.
+		if summary_text != next_steps.split(self.events.raw_text)[0]:
+			self.events.emit("stream", chunk=summary_text, replace=True)
+
+		# Hit the round cap or the time budget → the work is INCOMPLETE. Say so, so a big
+		# edit doesn't look finished; the user can reply "continue" to resume from here.
+		if unfinished:
+			hint = f'⚠️ {unfinished} — reply "continue" and I\'ll pick up where I left off.'
+			hint = f"\n\n{hint}" if summary_text else hint
+			summary_text += hint
+			self.events.emit("stream", chunk=hint)
+			suggestions = [CONTINUE_STEP, *suggestions][: next_steps.MAX_STEPS]
+
+		elapsed_ms = round((time.monotonic() - started) * 1000)
+		logger.info(
+			"AI turn done | home=%s rounds=%d llm_calls=%d prompt_tokens=%d "
+			"cached_tokens=%d completion_tokens=%d total_tokens=%d tool_failures=%d "
+			"stream_retries=%d elapsed_ms=%d stop=%s",
+			self.workspace.home,
+			len(self.trace),
+			self.usage["calls"],
+			self.usage["prompt_tokens"],
+			self.usage["cached_tokens"],
+			self.usage["completion_tokens"],
+			self.usage["total_tokens"],
+			len(self.tool_context.tool_failures),
+			self.stream_retries,
+			elapsed_ms,
+			self.stop_reason or "model_finished",
+		)
+		final_metadata = {
+			"status": "complete",
+			"model": self.model,
+			**reply_metadata,
+			# Trace for the agent debugger: why the turn ended + what the model did each
+			# round. Explains cases like "only 2 blocks updated" at a glance.
+			"debug": {
+				"stopReason": self.stop_reason or "model_finished",
+				"loopModel": self.loop_model,
+				"effort": self.effort.level,
+				"rounds": len(self.trace),
+				"argsRepaired": self.args_repaired,
+				"finishReasons": self.finish_reasons,
+				"toolFailures": self.tool_context.tool_failures,
+				"streamRetries": self.stream_retries,
+				"tokens": self.usage,
+				# How much room the conversation has: the loop model's window; the
+				# latest call's prompt_tokens (per_call) is the current context size.
+				"contextWindow": ModelRegistry.context_window(self.loop_model),
+				"elapsedMs": elapsed_ms,
+				"trace": self.trace,
+			},
+		}
+		if self.tool_context.plugins_written:
+			final_metadata["plugins"] = self.tool_context.plugins_written
+		if self.tool_context.web_sources:
+			final_metadata["sources"] = self.tool_context.web_sources
+		if suggestions:
+			final_metadata["suggestions"] = suggestions
+		if timeline := self.events.timeline:
+			# The turn's timeline — rendered live from step events, rehydrated from
+			# here on a session reload.
+			final_metadata["steps"] = timeline
+		AISession.try_append_message(
+			self.session_id,
+			"assistant",
+			summary_text,
+			message_type="chat",
+			task_type="agent",
+			metadata=final_metadata,
+		)
+		self.post_card(card)
+		self.maybe_name_session()
+		self.events.emit("complete", message=summary_text or "Done", after_commit=True)
+
+	def maybe_name_session(self) -> None:
+		"""The first completed turn names the chat: a short generated title reads
+		better in the session switcher than the raw first prompt ("Collection page
+		for The Pieces" vs "Create a collection page and link it here")."""
+		if not self.session_id or frappe.db.get_value(AISession.DOCTYPE, self.session_id, "title"):
+			return
+		first = frappe.db.get_value(
+			AISession.MESSAGE_DOCTYPE,
+			{"session": self.session_id, "role": "user"},
+			"content",
+			order_by="creation asc",
+		)
+		if not first:
+			return
+		try:
+			title = llm.complete(
+				self.model,
+				[
+					{
+						"role": "user",
+						"content": (
+							"Name this website-builder chat in 2-5 words — what it's about, not what was "
+							"asked. Title case, no quotes, no trailing punctuation. Reply with the title "
+							f"only.\nFirst message: {first[:400]}"
+						),
+					}
+				],
+				{"max_tokens": 24, "temperature": 0.3},
+				stream=False,
+				api_key=self.api_key,
+			)
+			title = (title or "").strip().strip("\"'.").strip()
+			if 0 < len(title) <= 60 and "\n" not in title:
+				frappe.db.set_value(AISession.DOCTYPE, self.session_id, "title", title, update_modified=False)
+		except Exception as e:
+			logger.warning("session title generation skipped: %s", e)
+
+	def handle_terminal(self, op: dict) -> str | None:
+		"""Run a terminal tool's handler (which emits the appropriate event and
+		persists the message). Returns the handler's return value: None = the turn
+		is over (question/plan/confirm card emitted); a string = the handler DECLINED
+		(invalid proposal) and the loop should continue with that as the tool result."""
+		tool = self.tools.get(op["tool_name"])
+		if missing := self.skill_missing(tool):
+			return missing
+		if not (tool and tool.handler):
+			return None
+		if tool.needs_approval:
+			asked = tool.needs_approval(self.tool_context, op["args"])
+			if isinstance(asked, PendingAction):
+				# the handler waits for the user, and runs only on Apply
+				request_confirmation(self, tool.name, asked.summary, asked.args)
+				return None
+			if asked is not None:
+				return asked
+		return tool.handler(self.tool_context, op["args"])
+
+
+def run_agent_job(
+	prompt: str,
+	model: str,
+	*,
+	home: str,
+	screen_context: dict | None = None,
+	workspace_args: dict | None = None,
+	**kwargs,
+):
+	# The queue carries ids, and no API key, so the key never sits in Redis. The workspace
+	# reads the database, so the job builds it.
+	workspace = get_workspace_class(home)(home, screen_context=screen_context, **(workspace_args or {}))
+	AgentRunner(prompt, model, llm.resolve_api_key(model), workspace=workspace, **kwargs).run()
